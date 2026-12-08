@@ -187,8 +187,8 @@ struct HUDView: View {
     static let boostNotches = Int(Prefs.boostSteps)
     static let gold = Color(red: 1.0, green: 0.82, blue: 0.35)
     // measured from a recording of macOS 27's own volume HUD (points)
-    static let pillHeight: CGFloat = 78
-    static let pillTop: CGFloat = 6          // overlaps the notch: the notch sits inside the pill's top
+    static let pillHeight: CGFloat = 80
+    static let pillTop: CGFloat = 5          // overlaps the notch: the notch sits inside the pill's top
     static let canvas = CGSize(width: 560, height: 110)
     static let segment: CGFloat = 11.4, segGap: CGFloat = 2
 
@@ -196,7 +196,7 @@ struct HUDView: View {
     static func pillWidth(boosted: Bool) -> CGFloat {
         let bar = CGFloat(sdrNotches) * segment + CGFloat(sdrNotches - 1) * segGap
         let extra = boosted ? segGap + 6 + segGap + CGFloat(boostNotches) * segment + CGFloat(boostNotches - 1) * segGap : 0
-        return 22 + 30 + 15 + bar + extra + 28
+        return 22 + 30 + 15 + bar + extra + 30.6
     }
 
     var body: some View {
@@ -207,7 +207,7 @@ struct HUDView: View {
         let shape = RoundedRectangle(cornerRadius: h / 2, style: .continuous)
         ZStack(alignment: .top) {
             shape.fill(.black)
-                .overlay(shape.strokeBorder(.white.opacity(0.17), lineWidth: 1))
+                .overlay(shape.strokeBorder(.white.opacity(0.2), lineWidth: 1))
                 .frame(width: w, height: h)
                 .overlay(alignment: .leading) {
                     content
@@ -237,7 +237,7 @@ struct HUDView: View {
                 }
             }
         }
-        .padding(.leading, 22).padding(.trailing, 28)
+        .padding(.leading, 22).padding(.trailing, 30.6)
         .padding(.top, 4)            // a touch below centre, like the volume HUD
         .fixedSize()
     }
@@ -270,7 +270,7 @@ final class HUD {
             p.backgroundColor = .clear
             p.hasShadow = false
             p.ignoresMouseEvents = true
-            p.level = .popUpMenu
+            p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)) - 1)   // above the menu bar's notch mask, like the system HUD
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             p.isReleasedWhenClosed = false
             p.contentView = NSHostingView(rootView: HUDView(m: model))
@@ -282,11 +282,12 @@ final class HUD {
         panel.setFrame(NSRect(x: f.midX - c.width / 2, y: f.maxY - c.height, width: c.width, height: c.height), display: false)
 
         closeWork?.cancel()
-        if !panel.isVisible || !model.expanded {
+        let onScreen = panel.isVisible && panel.occlusionState.contains(.visible)
+        if !onScreen || !model.expanded {
             model.expanded = false
-            panel.orderFrontRegardless()
             DispatchQueue.main.async { withAnimation(Self.pop) { self.model.expanded = true } }
         }
+        panel.orderFrontRegardless()
 
         hideWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
@@ -363,6 +364,7 @@ final class HUD {
 
         if !AXIsProcessTrusted() { askAccess() }
         installTap()
+        startWatchdog()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
         timer?.tolerance = 1
     }
@@ -490,17 +492,44 @@ final class HUD {
     private var tapSource: CFRunLoopSource?
 
     @objc func rebuildTap() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self else { return }
-            if let t = tap {
-                CGEvent.tapEnable(tap: t, enable: false)
-                if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
-                CFMachPortInvalidate(t)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.rebuildTapNow() }
+    }
+
+    func rebuildTapNow() {
+        if let t = tap {
+            CGEvent.tapEnable(tap: t, enable: false)
+            if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+            CFMachPortInvalidate(t)
+        }
+        tap = nil; tapSource = nil
+        installTap()
+    }
+
+    private var watchdog: Any?
+    /// The tap can go deaf (still "enabled", gets nothing). A plain listen-only monitor still sees the key
+    /// when that happens, because nobody swallowed it: then rebuild the tap and show the HUD for macOS's step.
+    func startWatchdog() {
+        watchdog = NSEvent.addGlobalMonitorForEvents(matching: .systemDefined) { [weak self] ns in
+            guard ns.subtype.rawValue == 8 else { return }
+            let code = (ns.data1 & 0xFFFF0000) >> 16
+            guard code == NX_KEYTYPE_BRIGHTNESS_UP || code == NX_KEYTYPE_BRIGHTNESS_DOWN,
+                  ((ns.data1 & 0xFF00) >> 8) == 0xA else { return }
+            let seen = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard let self, lastTapSeen < seen - 0.5 else { return }
+                NSLog("Lumen: key tap missed a brightness key; rebuilding it")
+                self.rebuildTapNow()
+                if Prefs.keysEnabled, self.screen != nil { self.showHUDNowPublic() }
             }
-            tap = nil; tapSource = nil
-            installTap()
+        }
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let t = self?.tap, !CGEvent.tapIsEnabled(tap: t) { NSLog("Lumen: tap was disabled; re-enabling"); CGEvent.tapEnable(tap: t, enable: true) }
+            }
         }
     }
+
+    func showHUDNowPublic() { showHUDNow() }
 
     fileprivate func installTap() {
         guard tap == nil else { return }
@@ -646,6 +675,8 @@ final class HUD {
 private let NX_KEYTYPE_BRIGHTNESS_UP = 2
 private let NX_KEYTYPE_BRIGHTNESS_DOWN = 3
 private var lastDownHandled = false
+/// when the tap last saw a brightness key (the watchdog compares this with what a plain monitor sees)
+private var lastTapSeen = 0.0
 
 private func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, ctx: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     // the tap's run loop source is on the main run loop
@@ -666,6 +697,7 @@ private func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEve
         return Unmanaged.passUnretained(event)
     }
     let down = ((ns.data1 & 0xFF00) >> 8) == 0xA
+    lastTapSeen = ProcessInfo.processInfo.systemUptime
     if !down {
         // swallow the key-up too when we own the key
         return lastDownHandled ? nil : Unmanaged.passUnretained(event)
