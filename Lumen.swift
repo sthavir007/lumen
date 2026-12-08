@@ -346,6 +346,12 @@ final class HUD {
         nc.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         wc.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.screensDidWakeNotification, object: nil)
         wc.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        // the key tap can go deaf after sleep or a screen lock while still reporting "enabled": rebuild it
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            wc.addObserver(self, selector: #selector(rebuildTap), name: name, object: nil)
+        }
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(rebuildTap),
+                                                            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
 
         if let i = CommandLine.arguments.firstIndex(of: "--hud-snapshot"), i + 1 < CommandLine.arguments.count {
             hudSnapshot(CommandLine.arguments[i + 1]); return
@@ -481,6 +487,21 @@ final class HUD {
         hud.show(on: s)
     }
 
+    private var tapSource: CFRunLoopSource?
+
+    @objc func rebuildTap() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            if let t = tap {
+                CGEvent.tapEnable(tap: t, enable: false)
+                if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+                CFMachPortInvalidate(t)
+            }
+            tap = nil; tapSource = nil
+            installTap()
+        }
+    }
+
     fileprivate func installTap() {
         guard tap == nil else { return }
         guard AXIsProcessTrusted() else {
@@ -497,7 +518,9 @@ final class HUD {
             return
         }
         tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
+        let src = CFMachPortCreateRunLoopSource(nil, t, 0)
+        tapSource = src
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
         updateMenu()
     }
