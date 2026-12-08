@@ -339,7 +339,13 @@ final class HUD {
         (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
     }
 
+    /// No App Nap: a napping Lumen answers the key tap seconds late, macOS gives up on it, and the HUD never shows.
+    private var noNap: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        lumenLog("started")
+        noNap = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                                                      reason: "Brightness keys must be answered instantly")
         buildMenu()
         registerHotKey()
 
@@ -517,14 +523,14 @@ final class HUD {
             let seen = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 guard let self, lastTapSeen < seen - 0.5 else { return }
-                NSLog("Lumen: key tap missed a brightness key; rebuilding it")
+                lumenLog("key tap missed a brightness key; rebuilding it")
                 self.rebuildTapNow()
                 if Prefs.keysEnabled, self.screen != nil { self.showHUDNowPublic() }
             }
         }
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                if let t = self?.tap, !CGEvent.tapIsEnabled(tap: t) { NSLog("Lumen: tap was disabled; re-enabling"); CGEvent.tapEnable(tap: t, enable: true) }
+                if let t = self?.tap, !CGEvent.tapIsEnabled(tap: t) { lumenLog("tap was disabled; re-enabling"); CGEvent.tapEnable(tap: t, enable: true) }
             }
         }
     }
@@ -674,6 +680,14 @@ final class HUD {
 
 private let NX_KEYTYPE_BRIGHTNESS_UP = 2
 private let NX_KEYTYPE_BRIGHTNESS_DOWN = 3
+/// Small log at ~/Library/Logs/Lumen.log (the unified log drops Lumen's NSLogs).
+func lumenLog(_ msg: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Lumen.log")
+    let line = "\(Date()) \(msg)\n"
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+    else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+}
+
 private var lastDownHandled = false
 /// when the tap last saw a brightness key (the watchdog compares this with what a plain monitor sees)
 private var lastTapSeen = 0.0
@@ -686,6 +700,7 @@ private func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEve
 @MainActor private func handleTap(type: CGEventType, event: CGEvent, ctx: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     let app = Unmanaged<App>.fromOpaque(ctx!).takeUnretainedValue()
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        lumenLog("tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input"); re-enabling")
         if let t = app.tap { CGEvent.tapEnable(tap: t, enable: true) }
         return Unmanaged.passUnretained(event)
     }
