@@ -344,7 +344,7 @@ final class HUD {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         lumenLog("started")
-        noNap = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        noNap = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
                                                       reason: "Brightness keys must be answered instantly")
         buildMenu()
         registerHotKey()
